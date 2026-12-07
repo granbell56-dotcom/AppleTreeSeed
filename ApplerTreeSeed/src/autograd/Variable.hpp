@@ -46,6 +46,7 @@ Variable mean(const Variable& a, int64_t axis, bool keepdim = false);
 Variable relu(const Variable& a);
 Variable gelu(const Variable& a);
 Variable softmax(const Variable& a);
+Variable causal_mask(const Variable& scores); // masque causal additif sur les deux derniers axes
 Variable add_scalar(const Variable& a, float s);
 Variable scale(const Variable& a, float s);
 Variable rsqrt(const Variable& a);

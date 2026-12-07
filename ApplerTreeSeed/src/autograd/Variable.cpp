@@ -348,6 +348,21 @@ Variable softmax(const Variable& a) {
     return out;
 }
 
+// Ajoute -inf aux positions futures, sur les deux derniers axes [..., query, key].
+// Construit via add pour conserver le chemin de gradient vers les scores.
+Variable causal_mask(const Variable& scores) {
+    const auto& sh = scores.value().shape();
+    if (sh.size() < 2 || sh[sh.size()-2] != sh[sh.size()-1])
+        throw std::invalid_argument("causal_mask: attend [ ..., sequence, sequence ]");
+    const int64_t n = sh.back();
+    Tensor mask(sh, 0.0f);
+    const int64_t matrices = scores.value().numel() / (n*n);
+    for (int64_t m=0; m<matrices; ++m)
+        for (int64_t i=0; i<n; ++i)
+            for (int64_t j=i+1; j<n; ++j) mask.data()[m*n*n+i*n+j] = -1.0e9f;
+    return add(scores, Variable(mask, false));
+}
+
 Variable add_scalar(const Variable& a, float s) {
     Variable out = make_result(a.value() + s, {a});
     if (out.requires_grad()) {
