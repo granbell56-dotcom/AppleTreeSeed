@@ -63,8 +63,8 @@ std::vector<int64_t> Model::generate(const std::vector<int64_t>& prompt,
         if (id < 0 || id >= config_.vocab_size)
             throw std::out_of_range("Model::generate : token hors vocabulaire");
 
-    if (static_cast<int64_t>(prompt.size()) > config_.context_len)
-        throw std::invalid_argument("Model::generate : prompt plus long que context_len");
+    // Fenetre glissante : un prompt plus long que context_len est accepte,
+    // seuls les context_len derniers tokens sont donnes au modele.
     std::vector<int64_t> result = prompt;
     std::mt19937_64 rng(seed);
     for (int64_t step = 0; step < max_new_tokens; ++step) {
