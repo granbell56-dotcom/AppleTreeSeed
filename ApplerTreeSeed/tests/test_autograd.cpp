@@ -83,7 +83,7 @@ void test_requires_grad() {
     Variable c(Tensor({1}, {10.0f}), false);   // constante
     Variable y = mul(a, c);
     y.backward();
-    CHECK(near(a.grad().data()[0], 10.0f));c
+    CHECK(near(a.grad().data()[0], 10.0f));
     CHECK(!c.has_grad());
 }
 
