@@ -2,9 +2,13 @@
 //
 // Modes :
 //   (rien)        entraine une fois (--steps etapes), garde le MEILLEUR modele
-//   --loop        entraine en boucle, tout seul, jusqu'a Ctrl+C (ou --patience)
+//                 (reprend automatiquement le checkpoint s'il existe ; --fresh pour repartir de zero)
+//   --loop        entraine en boucle, tout seul, jusqu'a Ctrl+C : a chaque plateau le meilleur
+//                 modele est conserve, on y revient et on relance un tour ; quand le modele a
+//                 converge, on attend du nouveau texte dans data/raw
 //   --chat        discute avec le modele sauvegarde (checkpoint)
 //   --generate T  genere une suite au texte T puis quitte
+#include <algorithm>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
@@ -13,8 +17,10 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "core/Random.hpp"
@@ -37,11 +43,15 @@ struct Options {
     int64_t eval_every = 100;
     int64_t eval_batches = 5;
     int64_t warmup = 100;
-    int64_t patience = 0;        // 0 = ne jamais s'arreter ; sinon nb d'evaluations sans progres
+    int64_t patience = 0;        // nb d'evaluations sans progres = plateau (0 : 5 en mode --loop, sinon jamais)
+    int64_t max_stalls = 3;      // --loop : plateaux consecutifs avant d'attendre du nouveau texte
+    float lr_decay = 0.7f;       // --loop : le learning rate est multiplie par ce facteur a chaque plateau
     float lr = 3e-3f;
     float min_lr = 3e-4f;
     float clip = 1.0f;
-    bool resume = false;
+    bool resume = false;         // (inutile : la reprise est automatique si un checkpoint existe)
+    bool fresh = false;          // ignorer le checkpoint existant et repartir de zero
+    bool raw = false;            // chat : ne pas utiliser le format Utilisateur/Assistant
     bool loop = false;
     bool chat = false;
     bool has_generate = false;
@@ -77,10 +87,14 @@ static bool parse(int argc, char** argv, Options& o) {
         else if (a == "--eval-every") o.eval_every = arg_i(next("--eval-every"));
         else if (a == "--warmup") o.warmup = arg_i(next("--warmup"));
         else if (a == "--patience") o.patience = arg_i(next("--patience"));
+        else if (a == "--stalls") o.max_stalls = arg_i(next("--stalls"));
+        else if (a == "--lr-decay") o.lr_decay = static_cast<float>(std::atof(next("--lr-decay")));
         else if (a == "--lr") o.lr = static_cast<float>(std::atof(next("--lr")));
         else if (a == "--min-lr") o.min_lr = static_cast<float>(std::atof(next("--min-lr")));
         else if (a == "--clip") o.clip = static_cast<float>(std::atof(next("--clip")));
         else if (a == "--resume") o.resume = true;
+        else if (a == "--fresh") o.fresh = true;
+        else if (a == "--raw") o.raw = true;
         else if (a == "--loop") o.loop = true;
         else if (a == "--chat") o.chat = true;
         else if (a == "--generate") { o.has_generate = true; o.generate_prompt = next("--generate"); }
@@ -136,13 +150,25 @@ static void sample_text(const Model& model, const Tokenizer& tok) {
 }
 
 // ------------------------------------------------------------------ entrainement
+static int64_t corpus_size(const Options& o, const Tokenizer& tok) {
+    try {
+        DataLoader dl(o.data_dir, tok, 0.1f);
+        return dl.total_size();
+    } catch (...) {
+        return -1;
+    }
+}
+
 static int run_train(Options& o) {
     Tokenizer tok;
 
-    // En reprise, la configuration vient du checkpoint : plus besoin de repeter --dim, --layers...
-    if (o.resume) {
+    // Reprise automatique : si un checkpoint existe, on repart de lui (sauf --fresh).
+    // La configuration vient alors du checkpoint : inutile de repeter --dim, --layers...
+    bool resume = false;
+    if (!o.fresh) {
         ModelConfig c{};
         if (read_config(o.ckpt, c)) {
+            resume = true;
             o.cfg = c;
             if (o.seq > o.cfg.context_len) o.seq = o.cfg.context_len;
         }
@@ -157,23 +183,35 @@ static int run_train(Options& o) {
               << ", dim=" << o.cfg.d_model << ", couches=" << o.cfg.n_layers
               << ", tetes=" << o.cfg.n_heads << ")\n";
 
-    if (o.resume) {
+    if (resume) {
         load_checkpoint(model, o.ckpt);
-        std::cout << "Reprise depuis " << o.ckpt << "\n";
+        std::cout << "Reprise depuis " << o.ckpt
+                  << " (utilisez --fresh pour repartir d'un modele vide)\n";
+    } else if (o.resume) {
+        std::cout << "--resume : aucun checkpoint trouve, depart d'un modele vide.\n";
     }
 
-    AdamW opt(model.parameters(), o.lr);
+    if (o.loop && o.patience == 0) o.patience = 5;
+
+    std::unique_ptr<AdamW> opt;
     Random data_rng(7), eval_rng(99);
 
     std::signal(SIGINT, on_sigint);
-    if (o.loop) std::cout << "Mode boucle : Ctrl+C pour arreter (le meilleur modele est deja sauvegarde).\n";
+    if (o.loop)
+        std::cout << "Mode boucle : Ctrl+C pour arreter (le meilleur modele est deja sauvegarde).\n"
+                  << "Plateau = " << o.patience << " evaluations sans progres ; apres "
+                  << o.max_stalls << " plateaux de suite, attente de nouveau texte dans "
+                  << o.data_dir << ".\n";
 
     const auto t0 = std::chrono::steady_clock::now();
     float best_val = std::numeric_limits<float>::infinity();
     int64_t last_total = -1;
     int64_t bad_evals = 0;
+    int64_t stalls = 0;
+    float lr_scale = 1.0f;
     int64_t round = 0;
-    bool stop = false;
+    bool stalled = false;
+    bool have_ckpt = resume;
 
     do {
         ++round;
@@ -192,27 +230,31 @@ static int run_train(Options& o) {
                   << dl.total_size() << " tokens (train " << dl.train_size()
                   << ", val " << dl.val_size() << ")\n";
 
-        // Nouveau corpus => la validation n'est plus comparable : on repart de zero.
+        // Nouveau corpus => la validation n'est plus comparable : on repart de zero
+        // (record de validation, compteur de plateaux, learning rate, etat de l'optimiseur).
         if (dl.total_size() != last_total) {
             best_val = evaluate(model, dl, o, eval_rng);
             bad_evals = 0;
+            stalls = 0;
+            lr_scale = 1.0f;
             last_total = dl.total_size();
+            opt = std::make_unique<AdamW>(model.parameters(), o.lr);
         }
 
-        Scheduler sched(o.lr, o.min_lr, o.warmup, o.steps);
+        Scheduler sched(o.lr * lr_scale, o.min_lr * lr_scale, o.warmup, o.steps);
         double run_loss = 0.0;
         int64_t run_n = 0;
 
         for (int64_t step = 0; step < o.steps && !g_stop; ++step) {
-            opt.set_lr(sched.lr_at(step));
-            opt.zero_grad();
+            opt->set_lr(sched.lr_at(step));
+            opt->zero_grad();
 
             Batch b = dl.sample(false, o.batch, o.seq, data_rng);
             Variable logits = model.forward(b.inputs);
             Variable loss = cross_entropy(logits, b.targets);
             loss.backward();
             const float gnorm = clip_grad_norm(model.parameters(), o.clip);
-            opt.step();
+            opt->step();
 
             run_loss += static_cast<double>(loss.value().data()[0]);
             ++run_n;
@@ -225,7 +267,7 @@ static int run_train(Options& o) {
                 std::cout << "tour " << round << " etape " << (step + 1) << "/" << o.steps
                           << " | train " << (run_loss / static_cast<double>(run_n))
                           << " | val " << val << (better ? " *" : "")
-                          << " | lr " << opt.lr()
+                          << " | lr " << opt->lr()
                           << " | |g| " << gnorm
                           << " | " << secs << " s\n";
                 run_loss = 0.0;
@@ -233,20 +275,52 @@ static int run_train(Options& o) {
                 if (better) {
                     best_val = val;
                     bad_evals = 0;
+                    stalls = 0;
                     save_checkpoint(model, o.ckpt);  // on ne garde que le meilleur
+                    have_ckpt = true;
                     sample_text(model, tok);
                 } else {
                     ++bad_evals;
                     if (o.patience > 0 && bad_evals >= o.patience) {
-                        std::cout << "Aucun progres depuis " << bad_evals
-                                  << " evaluations : arret.\n";
-                        stop = true;
+                        stalled = true;
                         break;
                     }
                 }
             }
         }
-    } while (o.loop && !g_stop && !stop);
+
+        if (g_stop) break;
+
+        if (stalled) {
+            stalled = false;
+            if (!o.loop) {
+                std::cout << "Aucun progres depuis " << bad_evals << " evaluations : arret.\n";
+                break;
+            }
+            ++stalls;
+            bad_evals = 0;
+            if (have_ckpt) load_checkpoint(model, o.ckpt);  // retour au meilleur modele
+            if (stalls >= o.max_stalls) {
+                std::cout << "Le modele a converge (meilleure val " << best_val
+                          << ", sauvegardee). En attente de nouveau texte dans " << o.data_dir
+                          << " ... (Ctrl+C pour quitter)\n" << std::flush;
+                const int64_t before = dl.total_size();
+                bool changed = false;
+                while (!g_stop && !changed) {
+                    for (int i = 0; i < 15 && !g_stop; ++i)
+                        std::this_thread::sleep_for(std::chrono::seconds(1));
+                    if (!g_stop) changed = corpus_size(o, tok) != before;
+                }
+                if (changed) std::cout << "Nouveau texte detecte : l'entrainement reprend.\n";
+            } else {
+                lr_scale *= o.lr_decay;
+                opt = std::make_unique<AdamW>(model.parameters(), o.lr * lr_scale);
+                std::cout << "Plateau " << stalls << "/" << o.max_stalls
+                          << " : retour au meilleur modele (val " << best_val
+                          << "), nouveau tour avec learning rate x" << lr_scale << "\n";
+            }
+        }
+    } while (o.loop && !g_stop);
 
     if (g_stop) std::cout << "Interrompu (Ctrl+C).\n";
     std::cout << "Termine. Meilleure validation : " << best_val
@@ -255,14 +329,32 @@ static int run_train(Options& o) {
 }
 
 // ------------------------------------------------------------------ generation / chat
+// Genere la suite de `text`. En mode dialogue (par defaut) le texte est habille en
+// "Utilisateur : ...\nAssistant :" et la reponse s'arrete au premier retour a la ligne.
 static std::string reply(const Model& model, const Tokenizer& tok, const Options& o,
                          const std::string& text, uint64_t seed) {
-    const std::vector<int64_t> prompt = tok.encode(text, true, false);
-    const std::vector<int64_t> out =
-        model.generate(prompt, o.max_new, o.temperature, o.top_k, seed);
-    const std::vector<int64_t> fresh(out.begin() + static_cast<std::ptrdiff_t>(prompt.size()),
-                                     out.end());
-    return tok.decode(fresh);
+    const bool dialogue = !o.raw;
+    const std::string wrapped = dialogue ? "Utilisateur : " + text + "\nAssistant :" : text;
+    std::vector<int64_t> ids = tok.encode(wrapped, !dialogue, false);
+
+    std::vector<int64_t> fresh;
+    const int64_t chunk = 24;
+    while (static_cast<int64_t>(fresh.size()) < o.max_new) {
+        const int64_t n = std::min<int64_t>(chunk, o.max_new - static_cast<int64_t>(fresh.size()));
+        const std::vector<int64_t> out = model.generate(ids, n, o.temperature, o.top_k, seed++);
+        fresh.insert(fresh.end(), out.begin() + static_cast<std::ptrdiff_t>(ids.size()), out.end());
+        ids = out;
+        if (dialogue && tok.decode(fresh).find('\n') != std::string::npos) break;
+    }
+
+    std::string result = tok.decode(fresh);
+    if (dialogue) {
+        const size_t nl = result.find('\n');
+        if (nl != std::string::npos) result.erase(nl);
+        const size_t first = result.find_first_not_of(' ');
+        result = first == std::string::npos ? std::string() : result.substr(first);
+    }
+    return result;
 }
 
 static bool load_for_inference(const Options& o, Random& rng, std::vector<Model>& holder) {
@@ -295,8 +387,9 @@ static int run_chat(const Options& o) {
 
     std::cout << "AppleTreeSeed - discussion (modele : ctx=" << model.config().context_len
               << ", dim=" << model.config().d_model << ")\n"
-              << "Ce modele continue le texte que vous ecrivez ; il ne comprend pas les questions.\n"
-              << "Commandes : /quit pour sortir.\n\n";
+              << (o.raw ? "Mode brut : le modele continue le texte que vous ecrivez.\n"
+                        : "Mode dialogue : le modele imite le format Utilisateur / Assistant.\n")
+              << "C'est un tout petit modele : il se trompe beaucoup. /quit pour sortir.\n\n";
 
     uint64_t seed = static_cast<uint64_t>(
         std::chrono::steady_clock::now().time_since_epoch().count());
